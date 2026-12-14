@@ -2,7 +2,6 @@ using System;
 using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Asyncs.Locks;
-using Soenneker.Extensions.ValueTask;
 
 namespace Soenneker.Dictionaries.SingletonKeys.SlidingExpiration;
 
@@ -11,7 +10,7 @@ internal sealed class SlidingExpirationEntry<TKey, TValue> : IDisposable, IAsync
     public readonly SlidingExpirationSingletonKeyDictionary<TKey, TValue> Owner;
     public readonly TKey Key;
     public readonly AsyncLock Lock;
-    public readonly Timer Timer;
+    private Timer? _timer;
 
     public TValue? Value;
     public bool HasValue;
@@ -22,12 +21,18 @@ internal sealed class SlidingExpirationEntry<TKey, TValue> : IDisposable, IAsync
         Owner = owner;
         Key = key;
         Lock = new AsyncLock();
+    }
 
-        Timer = new Timer(static state =>
+    // Under the entry lock, hits only extend the deadline. The pending callback
+    // checks that deadline and reschedules itself if the value is still in use.
+    internal void Touch(long expirationMilliseconds)
+    {
+        ExpiresAtTick = Environment.TickCount64 + expirationMilliseconds;
+        _timer ??= new Timer(static state =>
         {
             var entry = (SlidingExpirationEntry<TKey, TValue>) state!;
             entry.Owner.QueueExpiration(entry);
-        }, this, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        }, this, expirationMilliseconds, Timeout.Infinite);
     }
 
     public bool TryTakeValue(out TValue? value)
@@ -44,18 +49,11 @@ internal sealed class SlidingExpirationEntry<TKey, TValue> : IDisposable, IAsync
         return true;
     }
 
-    public void DisposeTimer()
-    {
-        Timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        Timer.Dispose();
-    }
+    internal void Reschedule(long remainingMilliseconds) => _timer!.Change(remainingMilliseconds, Timeout.Infinite);
 
-    public async ValueTask DisposeTimerAsync()
-    {
-        Timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
-        await Timer.DisposeAsync()
-                   .NoSync();
-    }
+    public void DisposeTimer() => _timer?.Dispose();
+
+    public ValueTask DisposeTimerAsync() => _timer?.DisposeAsync() ?? default;
 
     public void Dispose()
     {

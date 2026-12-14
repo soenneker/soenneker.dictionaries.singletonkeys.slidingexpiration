@@ -74,12 +74,18 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
                 if (!IsCurrentEntry(key, entry))
                     continue;
 
+                if (entry.HasValue && !IsExpired(entry))
+                {
+                    entry.Touch(_slidingExpirationMilliseconds);
+                    return entry.Value!;
+                }
+
                 await ExpireValueForReuseNoLock(entry).NoSync();
 
                 try
                 {
                     TValue value = await GetOrCreateNoLock(entry, key, cancellationToken).NoSync();
-                    ResetExpirationNoLock(entry);
+                    entry.Touch(_slidingExpirationMilliseconds);
                     return value;
                 }
                 catch
@@ -116,7 +122,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
             }
 
             value = entry.Value;
-            ResetExpirationNoLock(entry);
+            entry.Touch(_slidingExpirationMilliseconds);
             return true;
         }
     }
@@ -136,12 +142,18 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
                 if (!IsCurrentEntry(key, entry))
                     continue;
 
+                if (entry.HasValue && !IsExpired(entry))
+                {
+                    entry.Touch(_slidingExpirationMilliseconds);
+                    return entry.Value!;
+                }
+
                 ExpireValueForReuseNoLockSync(entry);
 
                 try
                 {
                     TValue value = GetOrCreateNoLock(entry, key, cancellationToken).AwaitSync();
-                    ResetExpirationNoLock(entry);
+                    entry.Touch(_slidingExpirationMilliseconds);
                     return value;
                 }
                 catch
@@ -468,12 +480,6 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         return _entries.GetOrAdd(key, static (k, owner) => new SlidingExpirationEntry<TKey, TValue>(owner, k), this);
     }
 
-    private void ResetExpirationNoLock(SlidingExpirationEntry<TKey, TValue> entry)
-    {
-        entry.ExpiresAtTick = Environment.TickCount64 + _slidingExpirationMilliseconds;
-        entry.Timer.Change(SlidingExpiration, Timeout.InfiniteTimeSpan);
-    }
-
     private async ValueTask ExpireValueForReuseNoLock(SlidingExpirationEntry<TKey, TValue> entry)
     {
         if (!entry.HasValue || !IsExpired(entry))
@@ -626,7 +632,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
             if (remainingMilliseconds > 0)
             {
-                entry.Timer.Change(TimeSpan.FromMilliseconds(remainingMilliseconds), Timeout.InfiniteTimeSpan);
+                entry.Reschedule(remainingMilliseconds);
                 return;
             }
 
