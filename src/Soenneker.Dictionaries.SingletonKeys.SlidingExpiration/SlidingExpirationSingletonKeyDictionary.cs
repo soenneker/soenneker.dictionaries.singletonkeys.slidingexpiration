@@ -19,6 +19,9 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     private Func<TKey, CancellationToken, ValueTask<TValue>>? _factory;
     private int _disposed;
 
+    // A hint only. ConcurrentDictionary.Count would lock every stripe on each snapshot.
+    private int _snapshotSize;
+
     public TimeSpan SlidingExpiration { get; }
 
     public SlidingExpirationSingletonKeyDictionary(TimeSpan slidingExpiration)
@@ -74,11 +77,8 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
                 if (!IsCurrentEntry(key, entry))
                     continue;
 
-                if (entry.HasValue && !IsExpired(entry))
-                {
-                    entry.Touch(_slidingExpirationMilliseconds);
+                if (entry.HasValue && entry.TryRefresh(_slidingExpirationMilliseconds))
                     return entry.Value!;
-                }
 
                 await ExpireValueForReuseNoLock(entry).NoSync();
 
@@ -115,14 +115,13 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
             if (!entry.HasValue)
                 return false;
 
-            if (IsExpired(entry))
+            if (!entry.TryRefresh(_slidingExpirationMilliseconds))
             {
                 ExpireEntryNoLockSync(key, entry);
                 return false;
             }
 
             value = entry.Value;
-            entry.Touch(_slidingExpirationMilliseconds);
             return true;
         }
     }
@@ -142,11 +141,8 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
                 if (!IsCurrentEntry(key, entry))
                     continue;
 
-                if (entry.HasValue && !IsExpired(entry))
-                {
-                    entry.Touch(_slidingExpirationMilliseconds);
+                if (entry.HasValue && entry.TryRefresh(_slidingExpirationMilliseconds))
                     return entry.Value!;
-                }
 
                 ExpireValueForReuseNoLockSync(entry);
 
@@ -303,7 +299,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         ThrowIfDisposed();
 
-        var result = new Dictionary<TKey, TValue>();
+        var result = new Dictionary<TKey, TValue>(_snapshotSize);
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
@@ -314,6 +310,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
             }
         }
 
+        _snapshotSize = result.Count;
         return result;
     }
 
@@ -321,7 +318,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         ThrowIfDisposed();
 
-        var result = new Dictionary<TKey, TValue>();
+        var result = new Dictionary<TKey, TValue>(_snapshotSize);
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
@@ -334,6 +331,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
             }
         }
 
+        _snapshotSize = result.Count;
         return result;
     }
 
@@ -341,7 +339,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         ThrowIfDisposed();
 
-        var result = new List<TKey>();
+        var result = new List<TKey>(_snapshotSize);
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
@@ -352,6 +350,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
             }
         }
 
+        _snapshotSize = result.Count;
         return result;
     }
 
@@ -359,7 +358,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         ThrowIfDisposed();
 
-        var result = new List<TKey>();
+        var result = new List<TKey>(_snapshotSize);
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
@@ -372,6 +371,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
             }
         }
 
+        _snapshotSize = result.Count;
         return result;
     }
 
@@ -379,7 +379,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         ThrowIfDisposed();
 
-        var result = new List<TValue>();
+        var result = new List<TValue>(_snapshotSize);
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
@@ -390,6 +390,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
             }
         }
 
+        _snapshotSize = result.Count;
         return result;
     }
 
@@ -397,7 +398,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         ThrowIfDisposed();
 
-        var result = new List<TValue>();
+        var result = new List<TValue>(_snapshotSize);
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
@@ -410,6 +411,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
             }
         }
 
+        _snapshotSize = result.Count;
         return result;
     }
 
@@ -515,18 +517,18 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         return true;
     }
 
-    private async ValueTask<(bool Success, TValue? Value)> TryGetSnapshotValueNoLock(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
+    private ValueTask<(bool Success, TValue? Value)> TryGetSnapshotValueNoLock(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
     {
         if (!IsCurrentEntry(key, entry) || !entry.HasValue)
-            return (false, default);
+            return default;
 
-        if (IsExpired(entry))
-        {
-            await ExpireEntryNoLock(key, entry).NoSync();
-            return (false, default);
-        }
+        return IsExpired(entry) ? ExpireSnapshotEntry(key, entry) : new((true, entry.Value));
+    }
 
-        return (true, entry.Value);
+    private async ValueTask<(bool Success, TValue? Value)> ExpireSnapshotEntry(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
+    {
+        await ExpireEntryNoLock(key, entry).NoSync();
+        return default;
     }
 
     private void RemoveEmptyEntryNoLock(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
@@ -562,6 +564,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
     private async ValueTask ClearEntries(CancellationToken cancellationToken)
     {
+        _snapshotSize = 0;
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
             SlidingExpirationEntry<TKey, TValue> entry = kvp.Value;
@@ -581,6 +584,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
     private void ClearEntriesSync()
     {
+        _snapshotSize = 0;
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
             SlidingExpirationEntry<TKey, TValue> entry = kvp.Value;
@@ -647,8 +651,14 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
     private bool TryRemoveEntry(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
     {
-        return ((ICollection<KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>>>) _entries)
-            .Remove(new KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>>(key, entry));
+        if (!_entries.TryRemove(new KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>>(key, entry)))
+            return false;
+
+        // Drop a stale size estimate when entries expire or are evicted.
+        if (_snapshotSize != 0)
+            _snapshotSize = 0;
+
+        return true;
     }
 
     private static bool IsExpired(SlidingExpirationEntry<TKey, TValue> entry)
@@ -682,16 +692,14 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         }
     }
 
-    private static async ValueTask DisposeValue(TValue? value)
+    private static ValueTask DisposeValue(TValue? value)
     {
-        switch (value)
-        {
-            case IAsyncDisposable asyncDisposable:
-                await asyncDisposable.DisposeAsync().NoSync();
-                break;
-            case IDisposable disposable:
-                disposable.Dispose();
-                break;
-        }
+        if (value is IAsyncDisposable asyncDisposable)
+            return asyncDisposable.DisposeAsync();
+
+        if (value is IDisposable disposable)
+            disposable.Dispose();
+
+        return default;
     }
 }

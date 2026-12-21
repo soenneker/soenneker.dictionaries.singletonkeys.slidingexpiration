@@ -25,6 +25,16 @@ internal sealed class SlidingExpirationEntry<TKey, TValue> : IDisposable, IAsync
 
     // Under the entry lock, hits only extend the deadline. The pending callback
     // checks that deadline and reschedules itself if the value is still in use.
+    internal bool TryRefresh(long expirationMilliseconds)
+    {
+        long now = Environment.TickCount64;
+        if (ExpiresAtTick <= now)
+            return false;
+
+        ExpiresAtTick = now + expirationMilliseconds;
+        return true;
+    }
+
     internal void Touch(long expirationMilliseconds)
     {
         ExpiresAtTick = Environment.TickCount64 + expirationMilliseconds;

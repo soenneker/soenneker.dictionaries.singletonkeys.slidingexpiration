@@ -14,6 +14,33 @@ public sealed class SlidingExpirationSingletonKeyDictionaryTests : HostedUnitTes
     }
 
     [Test]
+    public async Task Snapshots_follow_growth_removal_and_clear(CancellationToken cancellationToken)
+    {
+        await using var dictionary = new SlidingExpirationSingletonKeyDictionary<int, int>(TimeSpan.FromMinutes(1), static key => key);
+        for (int i = 0; i < 128; i++)
+            dictionary.GetSync(i);
+
+        (await dictionary.GetKeys(cancellationToken)).Count.Should().Be(128);
+        dictionary.GetValuesSync().Count.Should().Be(128);
+        dictionary.RemoveSync(0).Should().BeTrue();
+        (await dictionary.GetAll(cancellationToken)).ContainsKey(0).Should().BeFalse();
+        dictionary.ClearSync();
+        dictionary.GetKeysSync().Count.Should().Be(0);
+    }
+
+    [Test]
+    public async ValueTask AsyncSnapshotsIncludeDefaultValues(CancellationToken cancellationToken)
+    {
+        await using var dict = new SlidingExpirationSingletonKeyDictionary<int, int>(TimeSpan.FromMinutes(1), static key => key);
+        await dict.Get(0, cancellationToken);
+        await dict.Get(1, cancellationToken);
+
+        (await dict.GetKeys(cancellationToken)).Should().BeEquivalentTo(new[] { 0, 1 });
+        (await dict.GetValues(cancellationToken)).Should().BeEquivalentTo(new[] { 0, 1 });
+        (await dict.GetAll(cancellationToken)).Should().BeEquivalentTo(dict.GetAllSync());
+    }
+
+    [Test]
     public async ValueTask Get_reuses_value_before_sliding_expiration(CancellationToken cancellationToken)
     {
         var calls = 0;
