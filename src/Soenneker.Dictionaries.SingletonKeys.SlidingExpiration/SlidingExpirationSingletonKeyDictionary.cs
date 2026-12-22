@@ -14,10 +14,12 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     where TKey : notnull
 {
     private const double _maxTimerMilliseconds = 4_294_967_294D;
-    private readonly ConcurrentDictionary<TKey, SlidingExpirationEntry<TKey, TValue>> _entries = new();
+    // Only the first table allocation is serialized per closed type. Factories run outside this lock.
+    private static readonly Lock _initializationLock = new();
+    private volatile ConcurrentDictionary<TKey, SlidingExpirationEntry<TKey, TValue>>? _entries;
     private readonly long _slidingExpirationMilliseconds;
 
-    private Func<TKey, CancellationToken, ValueTask<TValue>>? _factory;
+    private Delegate? _factory;
     private int _disposed;
 
     // A hint only. ConcurrentDictionary.Count would lock every stripe on each snapshot.
@@ -106,7 +108,8 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         value = default;
         ThrowIfDisposed();
 
-        if (!_entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is not { } entries || !entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
             return false;
 
         using (entry.Lock.LockSync())
@@ -183,14 +186,14 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         ArgumentNullException.ThrowIfNull(state);
         ArgumentNullException.ThrowIfNull(factory);
 
-        SetFactory((key, cancellationToken) => factory(state, key, cancellationToken));
+        SetFactory((TKey key, CancellationToken cancellationToken) => factory(state, key, cancellationToken));
         return this;
     }
 
     public void SetInitialization(Func<TKey, ValueTask<TValue>> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((key, _) => func(key));
+        SetFactory(func);
     }
 
     public void SetInitialization(Func<TKey, CancellationToken, ValueTask<TValue>> func)
@@ -202,25 +205,25 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     public void SetInitialization(Func<ValueTask<TValue>> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((_, _) => func());
+        SetFactory(func);
     }
 
     public void SetInitialization(Func<TValue> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((_, _) => new ValueTask<TValue>(func()));
+        SetFactory(func);
     }
 
     public void SetInitialization(Func<TKey, TValue> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((key, _) => new ValueTask<TValue>(func(key)));
+        SetFactory(func);
     }
 
     public void SetInitialization(Func<TKey, CancellationToken, TValue> func)
     {
         ArgumentNullException.ThrowIfNull(func);
-        SetFactory((key, cancellationToken) => new ValueTask<TValue>(func(key, cancellationToken)));
+        SetFactory(func);
     }
 
     public bool TryRemove(TKey key, out TValue? value)
@@ -228,7 +231,8 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         value = default;
         ThrowIfDisposed();
 
-        if (!_entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is not { } entries || !entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
             return false;
 
         using (entry.Lock.LockSync())
@@ -247,7 +251,8 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         ThrowIfDisposed();
 
-        if (!_entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is not { } entries || !entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
             return false;
 
         AsyncLock gate = entry.Lock;
@@ -272,7 +277,8 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         ThrowIfDisposed();
 
-        if (!_entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
+        ArgumentNullException.ThrowIfNull(key);
+        if (_entries is not { } entries || !entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
             return false;
 
         using (entry.Lock.LockSync())
@@ -306,7 +312,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         var result = new Dictionary<TKey, TValue>(_snapshotSize);
 
-        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return result;
+
+        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in entries)
         {
             using (kvp.Value.Lock.LockSync())
             {
@@ -325,7 +334,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         var result = new Dictionary<TKey, TValue>(_snapshotSize);
 
-        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return result;
+
+        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in entries)
         {
             AsyncLock gate = kvp.Value.Lock;
             using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
@@ -349,7 +361,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         var result = new List<TKey>(_snapshotSize);
 
-        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return result;
+
+        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in entries)
         {
             using (kvp.Value.Lock.LockSync())
             {
@@ -368,7 +383,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         var result = new List<TKey>(_snapshotSize);
 
-        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return result;
+
+        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in entries)
         {
             AsyncLock gate = kvp.Value.Lock;
             using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
@@ -392,7 +410,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         var result = new List<TValue>(_snapshotSize);
 
-        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return result;
+
+        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in entries)
         {
             using (kvp.Value.Lock.LockSync())
             {
@@ -411,7 +432,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         var result = new List<TValue>(_snapshotSize);
 
-        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return result;
+
+        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in entries)
         {
             AsyncLock gate = kvp.Value.Lock;
             using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
@@ -470,12 +494,16 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         if (entry.HasValue)
             return entry.Value!;
 
-        Func<TKey, CancellationToken, ValueTask<TValue>>? factory = _factory;
-
-        if (factory is null)
-            throw new InvalidOperationException("Initialization func for SlidingExpirationSingletonKeyDictionary cannot be null");
-
-        TValue value = await factory(key, cancellationToken).NoSync();
+        TValue value = _factory switch
+        {
+            Func<TKey, TValue> sync => sync(key),
+            Func<TKey, CancellationToken, ValueTask<TValue>> asyncToken => await asyncToken(key, cancellationToken).NoSync(),
+            Func<TKey, ValueTask<TValue>> asyncKey => await asyncKey(key).NoSync(),
+            Func<TKey, CancellationToken, TValue> syncToken => syncToken(key, cancellationToken),
+            Func<TValue> simple => simple(),
+            Func<ValueTask<TValue>> asyncSimple => await asyncSimple().NoSync(),
+            _ => throw new InvalidOperationException("Initialization func for SlidingExpirationSingletonKeyDictionary cannot be null")
+        };
 
         entry.Value = value;
         entry.HasValue = true;
@@ -483,7 +511,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         return value;
     }
 
-    private void SetFactory(Func<TKey, CancellationToken, ValueTask<TValue>> factory)
+    private void SetFactory(Delegate factory)
     {
         ThrowIfDisposed();
 
@@ -493,7 +521,18 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
     private SlidingExpirationEntry<TKey, TValue> GetOrAddEntry(TKey key)
     {
-        return _entries.GetOrAdd(key, static (k, owner) => new SlidingExpirationEntry<TKey, TValue>(owner, k), this);
+        var entries = _entries ?? InitializeEntries(key);
+        return entries.GetOrAdd(key, static (k, owner) => new SlidingExpirationEntry<TKey, TValue>(owner, k), this);
+    }
+
+    private ConcurrentDictionary<TKey, SlidingExpirationEntry<TKey, TValue>> InitializeEntries(TKey key)
+    {
+        ArgumentNullException.ThrowIfNull(key);
+        lock (_initializationLock)
+        {
+            ThrowIfDisposed();
+            return _entries ??= new();
+        }
     }
 
     private async ValueTask ExpireValueForReuseNoLock(SlidingExpirationEntry<TKey, TValue> entry)
@@ -575,7 +614,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     private async ValueTask ClearEntries(CancellationToken cancellationToken)
     {
         _snapshotSize = 0;
-        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return;
+
+        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in entries)
         {
             SlidingExpirationEntry<TKey, TValue> entry = kvp.Value;
 
@@ -598,7 +640,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     private void ClearEntriesSync()
     {
         _snapshotSize = 0;
-        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
+        if (_entries is not { } entries)
+            return;
+
+        foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in entries)
         {
             SlidingExpirationEntry<TKey, TValue> entry = kvp.Value;
 
@@ -662,7 +707,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
     {
         // Entries are never reinserted. Only a removal attempt can invalidate a captured entry.
         return !entry.RemovalStarted ||
-               (_entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? current) && ReferenceEquals(current, entry));
+               (_entries!.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? current) && ReferenceEquals(current, entry));
     }
 
     private bool TryRemoveEntry(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
@@ -670,7 +715,7 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         // ClearSync removes before taking the entry lock. Publish this first so racing readers
         // consult the dictionary until they know which entry owns the key.
         entry.RemovalStarted = true;
-        if (!_entries.TryRemove(new KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>>(key, entry)))
+        if (!_entries!.TryRemove(new KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>>(key, entry)))
             return false;
 
         // Drop a stale size estimate when entries expire or are evicted.

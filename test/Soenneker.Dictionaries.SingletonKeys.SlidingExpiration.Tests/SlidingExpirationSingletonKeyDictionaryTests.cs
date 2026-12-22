@@ -14,6 +14,24 @@ public sealed class SlidingExpirationSingletonKeyDictionaryTests : HostedUnitTes
     }
 
     [Test]
+    public async Task ConcurrentFirstAccessAfterEmptyOperationsInitializesOnce(CancellationToken cancellationToken)
+    {
+        int calls = 0;
+        await using var cache = new SlidingExpirationSingletonKeyDictionary<string, int>(TimeSpan.FromMinutes(5),
+            _ => Interlocked.Increment(ref calls));
+        cache.ClearSync();
+        await cache.Clear(cancellationToken);
+        cache.TryRemove("missing", out _).Should().BeFalse();
+        await Parallel.ForAsync(0, 64, cancellationToken, async (_, token) =>
+        {
+            int value = await cache.Get("key", token);
+            value.Should().Be(1);
+        });
+
+        calls.Should().Be(1);
+    }
+
+    [Test]
     public async Task Waiting_reader_retries_after_synchronous_clear(CancellationToken cancellationToken)
     {
         var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
