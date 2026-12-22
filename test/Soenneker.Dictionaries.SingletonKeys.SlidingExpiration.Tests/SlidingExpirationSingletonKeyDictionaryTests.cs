@@ -14,6 +14,36 @@ public sealed class SlidingExpirationSingletonKeyDictionaryTests : HostedUnitTes
     }
 
     [Test]
+    public async Task Canceling_a_reader_keeps_the_shared_value_available(CancellationToken cancellationToken)
+    {
+        var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var dictionary = new SlidingExpirationSingletonKeyDictionary<int, int>(TimeSpan.FromMinutes(1),
+            _ => new ValueTask<int>(ready.Task));
+
+        using var stop = new CancellationTokenSource();
+        ValueTask<int> writer = dictionary.Get(7, cancellationToken);
+        try
+        {
+            Task<int> reader = dictionary.Get(7, stop.Token).AsTask();
+            reader.IsCompleted.Should().BeFalse();
+            stop.Cancel();
+            Func<Task> wait = () => reader.WaitAsync(cancellationToken);
+            await wait.Should().ThrowAsync<OperationCanceledException>();
+        }
+        finally
+        {
+            ready.SetResult(42);
+        }
+
+        (await writer).Should().Be(42);
+        Func<Task> canceledHit = () => dictionary.Get(7, stop.Token).AsTask();
+        await canceledHit.Should().ThrowAsync<OperationCanceledException>();
+        Func<Task> canceledClear = () => dictionary.Clear(stop.Token).AsTask();
+        await canceledClear.Should().ThrowAsync<OperationCanceledException>();
+        (await dictionary.Get(7, cancellationToken)).Should().Be(42);
+    }
+
+    [Test]
     public async Task Canceling_a_snapshot_does_not_interrupt_the_pending_writer(CancellationToken cancellationToken)
     {
         var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);

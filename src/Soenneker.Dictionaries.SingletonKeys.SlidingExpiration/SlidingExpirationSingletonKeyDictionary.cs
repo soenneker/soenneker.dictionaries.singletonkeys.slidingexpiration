@@ -71,7 +71,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
             SlidingExpirationEntry<TKey, TValue> entry = GetOrAddEntry(key);
 
-            using (await entry.Lock.Lock(cancellationToken).NoSync())
+            AsyncLock gate = entry.Lock;
+            using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
+                       ? lease
+                       : await gate.Lock(cancellationToken).NoSync())
             {
                 ThrowIfDisposed();
 
@@ -247,7 +250,8 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         if (!_entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? entry))
             return false;
 
-        using (await entry.Lock.Lock(CancellationToken.None).NoSync())
+        AsyncLock gate = entry.Lock;
+        using (gate.TryLock(out Releaser lease) ? lease : await gate.Lock().NoSync())
         {
             ThrowIfDisposed();
 
@@ -575,7 +579,10 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
         {
             SlidingExpirationEntry<TKey, TValue> entry = kvp.Value;
 
-            using (await entry.Lock.Lock(cancellationToken).NoSync())
+            AsyncLock gate = entry.Lock;
+            using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
+                       ? lease
+                       : await gate.Lock(cancellationToken).NoSync())
             {
                 if (!TryRemoveEntry(kvp.Key, entry))
                     continue;
@@ -622,7 +629,8 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
     private async ValueTask Expire(SlidingExpirationEntry<TKey, TValue> entry)
     {
-        using (await entry.Lock.Lock(CancellationToken.None).NoSync())
+        AsyncLock gate = entry.Lock;
+        using (gate.TryLock(out Releaser lease) ? lease : await gate.Lock().NoSync())
         {
             if (Volatile.Read(ref _disposed) == 1)
                 return;
