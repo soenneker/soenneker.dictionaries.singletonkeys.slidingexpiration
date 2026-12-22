@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Soenneker.Dictionaries.SingletonKeys.SlidingExpiration.Abstract;
 using Soenneker.Extensions.ValueTask;
+using Soenneker.Asyncs.Locks;
 
 namespace Soenneker.Dictionaries.SingletonKeys.SlidingExpiration;
 
@@ -322,12 +323,15 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
-            using (await kvp.Value.Lock.Lock(cancellationToken).NoSync())
+            AsyncLock gate = kvp.Value.Lock;
+            using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
+                       ? lease
+                       : await gate.Lock(cancellationToken).NoSync())
             {
-                (bool success, TValue? value) = await TryGetSnapshotValueNoLock(kvp.Key, kvp.Value).NoSync();
-
-                if (success)
+                if (TryReadSnapshot(kvp.Key, kvp.Value, out TValue? value, out bool expired))
                     result[kvp.Key] = value!;
+                else if (expired)
+                    await ExpireEntryNoLock(kvp.Key, kvp.Value).NoSync();
             }
         }
 
@@ -362,12 +366,15 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
-            using (await kvp.Value.Lock.Lock(cancellationToken).NoSync())
+            AsyncLock gate = kvp.Value.Lock;
+            using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
+                       ? lease
+                       : await gate.Lock(cancellationToken).NoSync())
             {
-                (bool success, _) = await TryGetSnapshotValueNoLock(kvp.Key, kvp.Value).NoSync();
-
-                if (success)
+                if (TryReadSnapshot(kvp.Key, kvp.Value, out _, out bool expired))
                     result.Add(kvp.Key);
+                else if (expired)
+                    await ExpireEntryNoLock(kvp.Key, kvp.Value).NoSync();
             }
         }
 
@@ -402,12 +409,15 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
         foreach (KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>> kvp in _entries)
         {
-            using (await kvp.Value.Lock.Lock(cancellationToken).NoSync())
+            AsyncLock gate = kvp.Value.Lock;
+            using (!cancellationToken.IsCancellationRequested && gate.TryLock(out Releaser lease)
+                       ? lease
+                       : await gate.Lock(cancellationToken).NoSync())
             {
-                (bool success, TValue? value) = await TryGetSnapshotValueNoLock(kvp.Key, kvp.Value).NoSync();
-
-                if (success)
+                if (TryReadSnapshot(kvp.Key, kvp.Value, out TValue? value, out bool expired))
                     result.Add(value!);
+                else if (expired)
+                    await ExpireEntryNoLock(kvp.Key, kvp.Value).NoSync();
             }
         }
 
@@ -502,33 +512,29 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
     private bool TryGetSnapshotValueNoLock(TKey key, SlidingExpirationEntry<TKey, TValue> entry, out TValue? value)
     {
-        value = default;
+        if (TryReadSnapshot(key, entry, out value, out bool expired))
+            return true;
 
+        if (expired)
+            ExpireEntryNoLockSync(key, entry);
+
+        return false;
+    }
+
+    // The caller holds the entry lock and chooses synchronous or asynchronous cleanup.
+    private bool TryReadSnapshot(TKey key, SlidingExpirationEntry<TKey, TValue> entry, out TValue? value, out bool expired)
+    {
+        value = default;
+        expired = false;
         if (!IsCurrentEntry(key, entry) || !entry.HasValue)
             return false;
 
-        if (IsExpired(entry))
-        {
-            ExpireEntryNoLockSync(key, entry);
+        expired = IsExpired(entry);
+        if (expired)
             return false;
-        }
 
         value = entry.Value;
         return true;
-    }
-
-    private ValueTask<(bool Success, TValue? Value)> TryGetSnapshotValueNoLock(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
-    {
-        if (!IsCurrentEntry(key, entry) || !entry.HasValue)
-            return default;
-
-        return IsExpired(entry) ? ExpireSnapshotEntry(key, entry) : new((true, entry.Value));
-    }
-
-    private async ValueTask<(bool Success, TValue? Value)> ExpireSnapshotEntry(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
-    {
-        await ExpireEntryNoLock(key, entry).NoSync();
-        return default;
     }
 
     private void RemoveEmptyEntryNoLock(TKey key, SlidingExpirationEntry<TKey, TValue> entry)

@@ -14,6 +14,38 @@ public sealed class SlidingExpirationSingletonKeyDictionaryTests : HostedUnitTes
     }
 
     [Test]
+    public async Task Canceling_a_snapshot_does_not_interrupt_the_pending_writer(CancellationToken cancellationToken)
+    {
+        var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using var dictionary = new SlidingExpirationSingletonKeyDictionary<int, int>(TimeSpan.FromMinutes(1),
+            _ => new ValueTask<int>(ready.Task));
+
+        ValueTask<int> writer = dictionary.Get(7, cancellationToken);
+        try
+        {
+            using var stop = new CancellationTokenSource();
+            Task snapshot = dictionary.GetKeys(stop.Token).AsTask();
+            snapshot.IsCompleted.Should().BeFalse();
+            stop.Cancel();
+            try
+            {
+                await snapshot.WaitAsync(cancellationToken);
+                throw new InvalidOperationException("Expected the snapshot to be canceled.");
+            }
+            catch (OperationCanceledException ex) when (ex.CancellationToken == stop.Token)
+            {
+            }
+        }
+        finally
+        {
+            ready.TrySetResult(42);
+        }
+
+        (await writer).Should().Be(42);
+        (await dictionary.GetValues(cancellationToken)).Should().ContainSingle().Which.Should().Be(42);
+    }
+
+    [Test]
     public async Task Snapshots_follow_growth_removal_and_clear(CancellationToken cancellationToken)
     {
         await using var dictionary = new SlidingExpirationSingletonKeyDictionary<int, int>(TimeSpan.FromMinutes(1), static key => key);
