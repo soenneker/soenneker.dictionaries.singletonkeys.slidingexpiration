@@ -660,11 +660,16 @@ public sealed class SlidingExpirationSingletonKeyDictionary<TKey, TValue> : ISli
 
     private bool IsCurrentEntry(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
     {
-        return _entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? current) && ReferenceEquals(current, entry);
+        // Entries are never reinserted. Only a removal attempt can invalidate a captured entry.
+        return !entry.RemovalStarted ||
+               (_entries.TryGetValue(key, out SlidingExpirationEntry<TKey, TValue>? current) && ReferenceEquals(current, entry));
     }
 
     private bool TryRemoveEntry(TKey key, SlidingExpirationEntry<TKey, TValue> entry)
     {
+        // ClearSync removes before taking the entry lock. Publish this first so racing readers
+        // consult the dictionary until they know which entry owns the key.
+        entry.RemovalStarted = true;
         if (!_entries.TryRemove(new KeyValuePair<TKey, SlidingExpirationEntry<TKey, TValue>>(key, entry)))
             return false;
 

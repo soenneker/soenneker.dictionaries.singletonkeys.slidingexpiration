@@ -14,6 +14,48 @@ public sealed class SlidingExpirationSingletonKeyDictionaryTests : HostedUnitTes
     }
 
     [Test]
+    public async Task Waiting_reader_retries_after_synchronous_clear(CancellationToken cancellationToken)
+    {
+        var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);
+        int calls = 0;
+        await using var dictionary = new SlidingExpirationSingletonKeyDictionary<int, int>(TimeSpan.FromMinutes(1),
+            _ => Interlocked.Increment(ref calls) == 1 ? new ValueTask<int>(ready.Task) : new ValueTask<int>(2));
+
+        ValueTask<int> writer = dictionary.Get(1, cancellationToken);
+        ValueTask<int> reader = dictionary.Get(1, cancellationToken);
+        Task clear = Task.Run(dictionary.ClearSync, cancellationToken);
+        try
+        {
+            // The old entry stays locked until the first factory completes. A new entry can
+            // be initialized as soon as ClearSync has detached the old one.
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(TimeSpan.FromSeconds(5));
+            while (true)
+            {
+                using var probe = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+                probe.CancelAfter(TimeSpan.FromMilliseconds(10));
+                try
+                {
+                    (await dictionary.Get(1, probe.Token)).Should().Be(2);
+                    break;
+                }
+                catch (OperationCanceledException) when (!timeout.IsCancellationRequested)
+                {
+                }
+            }
+        }
+        finally
+        {
+            ready.TrySetResult(1);
+        }
+
+        (await writer).Should().Be(1);
+        (await reader).Should().Be(2);
+        await clear;
+        calls.Should().Be(2);
+    }
+
+    [Test]
     public async Task Canceling_a_reader_keeps_the_shared_value_available(CancellationToken cancellationToken)
     {
         var ready = new TaskCompletionSource<int>(TaskCreationOptions.RunContinuationsAsynchronously);

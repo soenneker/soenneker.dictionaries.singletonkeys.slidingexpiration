@@ -14,6 +14,7 @@ internal sealed class SlidingExpirationEntry<TKey, TValue> : IDisposable, IAsync
 
     public TValue? Value;
     public bool HasValue;
+    public volatile bool RemovalStarted;
     public long ExpiresAtTick;
 
     public SlidingExpirationEntry(SlidingExpirationSingletonKeyDictionary<TKey, TValue> owner, TKey key)
